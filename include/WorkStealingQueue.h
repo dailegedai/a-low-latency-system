@@ -44,6 +44,8 @@ public:
         // storage，继续承担“是否仍有未消费对象”的所有权/复用状态。
         alignas(T) std::byte storage[sizeof(T)];
         std::atomic<T*> data{nullptr};
+        // index+1：存在未认领对象；0：无可认领对象（含已被 owner/thief
+        // 认领、但仍在 move/析构中的对象）。
         std::atomic<uint64_t> round{0};
 
         T* slot() noexcept
@@ -273,21 +275,25 @@ bool QueueWorker<T>::pop(T& item)
     int64_t t = s->top.load(std::memory_order_acquire);
 
     if (b - 1 > t) {
-        // 正常 LIFO 取尾（位置 b-1，无 thief 竞争：thief 只从 top 侧）
+        // 正常 LIFO 取尾（位置 b-1）；随后通过 round 与 thief 竞争所有权。
         typename QueueShared<T>::Cell* cell = &a->cells[static_cast<uint64_t>(b - 1) & a->mask];
+        // b-1 > t 只说明读取 top 时目标不在队头，并不保留 b-1。必须先认领
+        // round，防止 thief 把前面的元素偷完后继续偷走本次目标。
+        uint64_t expected_round = static_cast<uint64_t>(b);
+        if (!cell->round.compare_exchange_strong(expected_round, 0,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed)) {
+            return false;
+        }
         T* p = cell->data.load(std::memory_order_acquire);
         if (p == nullptr) {
-            return false; // 防御（owner 独占 b-1 > t，正常不触发）
+            return false; // 防御（round 有效应保证 data 可见且非空）
         }
         bottom_ = b - 1;
         item = std::move(*p);
         p->~T();
         // 内联 storage 必须在 move + 析构后才可被环绕复用。
         cell->data.store(nullptr, std::memory_order_release);
-        // 仅当 round 仍是自己的（= b）才清，避免覆盖 owner 环绕后已写入的新 round。
-        uint64_t expected_round = static_cast<uint64_t>(b);
-        cell->round.compare_exchange_weak(expected_round, 0, std::memory_order_acq_rel,
-                                          std::memory_order_relaxed);
         return true;
     }
 
@@ -302,6 +308,12 @@ bool QueueWorker<T>::pop(T& item)
         return false; // thief 抢走
     }
     typename QueueShared<T>::Cell* cell = &a->cells[static_cast<uint64_t>(t) & a->mask];
+    uint64_t expected_round = static_cast<uint64_t>(t) + 1;
+    if (!cell->round.compare_exchange_strong(expected_round, 0,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_relaxed)) {
+        return false;
+    }
     T* p = cell->data.load(std::memory_order_acquire);
     bottom_ = t + 1;
     if (p == nullptr) {
@@ -310,11 +322,6 @@ bool QueueWorker<T>::pop(T& item)
     item = std::move(*p);
     p->~T();
     cell->data.store(nullptr, std::memory_order_release);
-    {
-        uint64_t expected_round = static_cast<uint64_t>(t) + 1;
-        cell->round.compare_exchange_weak(expected_round, 0, std::memory_order_acq_rel,
-                                          std::memory_order_relaxed);
-    }
     return true;
 }
 
@@ -369,21 +376,24 @@ bool QueueStealer<T>::stealLocked(T& item)
         return false; // 竞争失败
     }
 
+    // 与 owner 的正常 pop 竞争真实所有权。top CAS 成功只代表本 thief
+    // 在 thief 之间胜出；owner 可能已先认领目标，此时不能访问 p。
+    uint64_t expected_round = static_cast<uint64_t>(t) + 1;
+    if (!cell->round.compare_exchange_strong(expected_round, 0,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_relaxed)) {
+        return false;
+    }
+
     // 认领成功，独占位置 t。对象销毁前不能清 data：内联 storage 尚未
     // 释放时 owner 不能环绕复用它。
     T* p = cell->data.load(std::memory_order_acquire);
     if (p == nullptr) {
-        return false; // 防御（round==t+1 应保证 data 可见且非空）
+        return false; // 防御（round 有效应保证 data 可见且非空）
     }
     item = std::move(*p);
     p->~T();
     cell->data.store(nullptr, std::memory_order_release);
-    // 消费后 CAS 置 round 无效（0），防环绕复用误判
-    {
-        uint64_t expected_round = static_cast<uint64_t>(t) + 1;
-        cell->round.compare_exchange_weak(expected_round, 0, std::memory_order_acq_rel,
-                                          std::memory_order_relaxed);
-    }
     return true;
 }
 

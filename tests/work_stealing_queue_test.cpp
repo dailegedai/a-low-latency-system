@@ -44,6 +44,49 @@ struct TrackedValue {
     int value;
 };
 
+struct OwnerTargetProbe {
+    struct Stats {
+        static constexpr int TARGET = 3;
+
+        Stats()
+        {
+            for (auto& count : moves) {
+                count.store(0, std::memory_order_relaxed);
+            }
+        }
+
+        std::atomic<int> moves[8];
+        std::atomic<int> head_moves{0};
+        std::atomic<int> target_entries{0};
+        std::atomic<int> target_attempts_done{0};
+        std::atomic<bool> stolen_by_thief{false};
+        testutil::Gate release_target;
+    };
+
+    explicit OwnerTargetProbe(int v = -1, Stats* s = nullptr) : value(v), stats(s) {}
+    OwnerTargetProbe(const OwnerTargetProbe&) = default;
+    OwnerTargetProbe(OwnerTargetProbe&&) noexcept = default;
+    OwnerTargetProbe& operator=(const OwnerTargetProbe&) = default;
+    OwnerTargetProbe& operator=(OwnerTargetProbe&& other) noexcept
+    {
+        value = other.value;
+        stats = other.stats;
+        stats->moves[value].fetch_add(1, std::memory_order_relaxed);
+        if (value < Stats::TARGET) {
+            stats->head_moves.fetch_add(1, std::memory_order_release);
+        } else if (value == Stats::TARGET) {
+            stats->target_entries.fetch_add(1, std::memory_order_release);
+            // owner 在旧实现中此时尚未认领 round；暂停 move 给 thief 留下
+            // 完整的“抢走即将消费对象”窗口。
+            stats->release_target.wait();
+        }
+        return *this;
+    }
+
+    int value;
+    Stats* stats;
+};
+
 static uintptr_t cache_line_address(const void* address)
 {
     return reinterpret_cast<uintptr_t>(address) & ~uintptr_t{63};
@@ -309,6 +352,99 @@ static bool test_last_element_race()
     return true;
 }
 
+// owner 已进入正常 LIFO 路径并开始 move b-1 时，thief 才偷完前面元素。
+// owner 必须先 CAS 认领 round，使 thief 无法同时认领同一个目标。
+static bool test_owner_target_claim_race()
+{
+    constexpr int ITEMS = 4;
+    constexpr int ROUNDS = 100;
+
+    for (int round = 0; round < ROUNDS; ++round) {
+        OwnerTargetProbe::Stats stats;
+        QueueWorker<OwnerTargetProbe> wk(8);
+        for (int i = 0; i < ITEMS; ++i) {
+            CHECK(wk.push(OwnerTargetProbe(i, &stats)));
+        }
+
+        QueueStealer<OwnerTargetProbe> thief1 = wk.make_stealer();
+        QueueStealer<OwnerTargetProbe> thief2 = wk.make_stealer();
+        std::atomic<int> ready{0};
+        std::atomic<bool> thieves_start{false};
+        std::atomic<bool> owner_popped{false};
+
+        auto wait_thieves_start = [&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!thieves_start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        };
+
+        std::thread owner([&] {
+            OwnerTargetProbe value;
+            owner_popped.store(wk.pop(value), std::memory_order_release);
+        });
+        std::thread thief_a([&] {
+            wait_thieves_start();
+            while (stats.head_moves.load(std::memory_order_acquire) <
+                   OwnerTargetProbe::Stats::TARGET) {
+                OwnerTargetProbe value;
+                if (!thief1.steal(value)) {
+                    std::this_thread::yield();
+                }
+            }
+            OwnerTargetProbe value;
+            if (thief1.steal(value)) {
+                stats.stolen_by_thief.store(true, std::memory_order_release);
+            }
+            stats.target_attempts_done.fetch_add(1, std::memory_order_release);
+        });
+        std::thread thief_b([&] {
+            wait_thieves_start();
+            while (stats.head_moves.load(std::memory_order_acquire) <
+                   OwnerTargetProbe::Stats::TARGET) {
+                OwnerTargetProbe value;
+                if (!thief2.steal(value)) {
+                    std::this_thread::yield();
+                }
+            }
+            OwnerTargetProbe value;
+            if (thief2.steal(value)) {
+                stats.stolen_by_thief.store(true, std::memory_order_release);
+            }
+            stats.target_attempts_done.fetch_add(1, std::memory_order_release);
+        });
+
+        CHECK(testutil::waitUntil([&] {
+            return ready.load(std::memory_order_acquire) == 2;
+        }));
+        CHECK(testutil::waitUntil([&] {
+            return stats.target_entries.load(std::memory_order_acquire) == 1;
+        }));
+        thieves_start.store(true, std::memory_order_release);
+
+        // 旧实现：thief 会进入目标 move 并阻塞，使 target_entries 变为 2。
+        // 新实现：thief 的 round CAS 失败并返回，两次 attempt 都完成。
+        CHECK(testutil::waitUntil([&] {
+            return stats.target_entries.load(std::memory_order_acquire) >= 2 ||
+                   stats.target_attempts_done.load(std::memory_order_acquire) == 2;
+        }));
+        stats.release_target.release();
+
+        owner.join();
+        thief_a.join();
+        thief_b.join();
+
+        CHECK(owner_popped.load(std::memory_order_acquire));
+        CHECK(stats.head_moves.load(std::memory_order_acquire) ==
+              OwnerTargetProbe::Stats::TARGET);
+        CHECK(stats.target_entries.load(std::memory_order_acquire) == 1);
+        CHECK(stats.moves[OwnerTargetProbe::Stats::TARGET].load(
+                  std::memory_order_relaxed) == 1);
+        CHECK(!stats.stolen_by_thief.load(std::memory_order_acquire));
+    }
+    return true;
+}
+
 // 多 deque × 多 thief：无丢无重（和校验）。
 // 每 deque 一个 Worker（owner 只 push，满则自旋），多 thief 用各自 Stealer 并发 steal。
 static bool test_multithread_steal()
@@ -515,6 +651,10 @@ int main()
 
     std::cout << "[race] last element owner-vs-thief\n";
     test_last_element_race();
+    std::cout << "  PASS\n";
+
+    std::cout << "[race] owner target vs thief round claim\n";
+    test_owner_target_claim_race();
     std::cout << "  PASS\n";
 
     std::cout << "[MPMC] " << 4 << " workers x " << 4 << " thieves, no loss/dup\n";
