@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -13,6 +14,35 @@
 using llengine::QueueWorker;
 using llengine::QueueStealer;
 using llengine::QueueShared;
+
+struct InlineOnlyValue {
+    explicit InlineOnlyValue(int v = 0) : value(v) {}
+
+    static void* operator new(std::size_t) = delete;
+    static void operator delete(void*) = delete;
+
+    int value;
+};
+
+struct TrackedValue {
+    explicit TrackedValue(int v = 0) : value(v) { ++live; }
+    TrackedValue(const TrackedValue& other) : value(other.value) { ++live; }
+    TrackedValue(TrackedValue&& other) noexcept : value(other.value) { ++live; }
+    ~TrackedValue() { --live; }
+    TrackedValue& operator=(const TrackedValue& other)
+    {
+        value = other.value;
+        return *this;
+    }
+    TrackedValue& operator=(TrackedValue&& other) noexcept
+    {
+        value = other.value;
+        return *this;
+    }
+
+    static inline int live = 0;
+    int value;
+};
 
 static uintptr_t cache_line_address(const void* address)
 {
@@ -94,6 +124,40 @@ static bool test_grow_wrap_around()
         }
     }
     CHECK(wk.empty());
+    return true;
+}
+
+// 元素直接构造在 Cell 内，不受 T::operator new 限制；grow 也必须搬动对象。
+static bool test_inline_storage_without_heap()
+{
+    QueueWorker<InlineOnlyValue> wk(2);
+    for (int i = 1; i <= 100; ++i) {
+        CHECK(wk.push(InlineOnlyValue(i)));
+    }
+
+    for (int i = 100; i >= 1; --i) {
+        InlineOnlyValue x;
+        CHECK(wk.pop(x) && x.value == i);
+    }
+    CHECK(wk.empty());
+    return true;
+}
+
+static bool test_inline_storage_lifetime()
+{
+    {
+        QueueWorker<TrackedValue> wk(2);
+        for (int i = 1; i <= 20; ++i) {
+            CHECK(wk.push(TrackedValue(i)));
+        }
+        for (int i = 20; i >= 11; --i) {
+            TrackedValue x;
+            CHECK(wk.pop(x) && x.value == i);
+        }
+        // QueueShared 析构必须销毁剩余未消费对象。
+        CHECK(TrackedValue::live == 10);
+    }
+    CHECK(TrackedValue::live == 0);
     return true;
 }
 
@@ -435,6 +499,14 @@ int main()
 
     std::cout << "[grow] push/pop interleave with wrap-around\n";
     test_grow_wrap_around();
+    std::cout << "  PASS\n";
+
+    std::cout << "[inline] element storage does not call T::operator new\n";
+    test_inline_storage_without_heap();
+    std::cout << "  PASS\n";
+
+    std::cout << "[inline] element lifetime across grow/destruction\n";
+    test_inline_storage_lifetime();
     std::cout << "  PASS\n";
 
     std::cout << "[batch] one epoch guard for multiple steals\n";

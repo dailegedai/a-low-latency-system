@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <thread>
+#include <utility>
 #include <vector>
 
 
@@ -30,27 +32,40 @@ public:
 
     ~QueueShared()
     {
-        // 清理当前（最新）Array 中未消费元素：被消费/grow 搬移的槽 data 已
-        // exchange 置空，剩余非空即需释放。所有未消费数据最终都在最新 Array。
-        Array* a = array_.load(std::memory_order_relaxed);
-        for (auto& cell : a->cells) {
-            T* p = cell.data.exchange(nullptr, std::memory_order_acq_rel);
-            delete p;
-        }
-        delete a;
+        // 所有未消费元素最终都在最新 Array；Array 析构负责销毁内联对象。
+        delete array_.load(std::memory_order_relaxed);
     }
 
     QueueShared(const QueueShared&) = delete;
     QueueShared& operator=(const QueueShared&) = delete;
 
     struct Cell {
+        // T 直接构造在槽内，避免每次 push 做一次堆分配。data 指向自己的
+        // storage，继续承担“是否仍有未消费对象”的所有权/复用状态。
+        alignas(T) std::byte storage[sizeof(T)];
         std::atomic<T*> data{nullptr};
         std::atomic<uint64_t> round{0};
+
+        T* slot() noexcept
+        {
+            return std::launder(reinterpret_cast<T*>(storage));
+        }
     };
 
     struct Array {
         explicit Array(size_t cap)
             : mask(cap - 1), cells(cap) {}
+
+        ~Array()
+        {
+            for (auto& cell : cells) {
+                T* p = cell.data.load(std::memory_order_relaxed);
+                if (p != nullptr) {
+                    p->~T();
+                }
+            }
+        }
+
         const size_t mask;
         std::vector<Cell> cells;
     };
@@ -81,6 +96,7 @@ public:
 
     // ---- owner 专用 ----
     [[gnu::always_inline]] bool push(const T& item);  // 尾插 LIFO；满时自动 grow
+    [[gnu::always_inline]] bool push(T&& item);
     bool pop(T& item);         // 尾取 LIFO
 
     size_t size() const;       // 近似（top 异步）
@@ -90,8 +106,10 @@ public:
 private:
     friend class QueueStealer<T>;
 
-    [[gnu::always_inline]] bool tryPushFast(const T& item);
-    [[gnu::noinline, gnu::cold]] bool pushSlow(const T& item);
+    template <typename U>
+    [[gnu::always_inline]] bool tryPushFast(U&& item);
+    template <typename U>
+    [[gnu::noinline, gnu::cold]] bool pushSlow(U&& item);
     void grow();               // owner：容量满时扩容
 
     std::shared_ptr<QueueShared<T>> shared_;
@@ -123,7 +141,8 @@ private:
 
 // QueueWorker —— owner 实现
 template <typename T>
-[[gnu::always_inline]] inline bool QueueWorker<T>::tryPushFast(const T& item)
+template <typename U>
+[[gnu::always_inline]] inline bool QueueWorker<T>::tryPushFast(U&& item)
 {
     QueueShared<T>* s = shared_plain_;
     typename QueueShared<T>::Array* a = current_;
@@ -137,20 +156,22 @@ template <typename T>
     // 有空间：写入逻辑位置 b 对应的物理槽。
     typename QueueShared<T>::Cell* cell =
         &a->cells[static_cast<uint64_t>(b) & a->mask];
-    // 槽位环绕复用：该物理槽上一轮数据必须已被消费方置空（pop/steal
-    // exchange 或 grow 搬移时 exchange），正常必空；此处仅防御并发 thief
-    // 恰好正在 exchange 的极短窗口（有界等待）。
+    // 槽位环绕复用：上一轮对象必须已完成析构并置空 data。pop/steal 会在
+    // 完成 move + 析构后才释放槽；此处等待该极短窗口。
     while (cell->data.load(std::memory_order_acquire) != nullptr) {
         std::this_thread::yield();
     }
-    cell->data.store(new T(item), std::memory_order_release);
+    T* slot = cell->slot();
+    ::new (static_cast<void*>(slot)) T(std::move_if_noexcept(item));
+    cell->data.store(slot, std::memory_order_release);
     cell->round.store(static_cast<uint64_t>(b) + 1, std::memory_order_release);
     bottom_ = b + 1; // 普通写，owner 私有
     return true;
 }
 
 template <typename T>
-[[gnu::noinline, gnu::cold]] bool QueueWorker<T>::pushSlow(const T& item)
+template <typename U>
+[[gnu::noinline, gnu::cold]] bool QueueWorker<T>::pushSlow(U&& item)
 {
     do {
         grow();
@@ -165,6 +186,15 @@ template <typename T>
         return true;
     }
     return pushSlow(item);
+}
+
+template <typename T>
+[[gnu::always_inline]] inline bool QueueWorker<T>::push(T&& item)
+{
+    if (tryPushFast(std::move(item))) {
+        return true;
+    }
+    return pushSlow(std::move(item));
 }
 
 template <typename T>
@@ -186,29 +216,47 @@ void QueueWorker<T>::grow()
     int64_t t = s->top.load(std::memory_order_acquire);
     int64_t b = bottom_;
 
-    // 4) 把 [t, b) 的指针搬到新 Array，并用 exchange 置空旧槽。
-    //    置空是关键：否则旧槽残留"影子指针"，后续 push 环绕写回该物理槽时
-    //    会误以为 data 未消费而无限等待（实测死锁根因）。
-    //    （窗口内无 thief，exchange 安全；数据所有权转给 new_a。）
+    // 4) 把 [t, b) 的内联对象搬到新 Array。窗口内无 thief，可安全读取。
+    //    先完成所有新对象构造，再销毁旧对象：若构造抛异常，旧 Array 保持
+    //    完整；new_a 的析构会清理已经构造的新对象。
+    try {
+        for (int64_t i = t; i < b; ++i) {
+            typename QueueShared<T>::Cell* oc =
+                &old_a->cells[static_cast<uint64_t>(i) & old_a->mask];
+            T* p = oc->data.load(std::memory_order_acquire);
+            if (p == nullptr) {
+                continue; // 该槽已被消费（窗口建立前 thief 偷走），跳过
+            }
+            typename QueueShared<T>::Cell* nc =
+                &new_a->cells[static_cast<uint64_t>(i) & new_a->mask];
+            T* slot = nc->slot();
+            ::new (static_cast<void*>(slot))
+                T(std::move_if_noexcept(*p));
+            nc->data.store(slot, std::memory_order_relaxed);
+            nc->round.store(static_cast<uint64_t>(i) + 1,
+                            std::memory_order_release);
+        }
+    } catch (...) {
+        delete new_a;
+        throw;
+    }
+
+    // 所有源对象都已成功转移/复制，销毁旧对象并清空槽状态。
     for (int64_t i = t; i < b; ++i) {
         typename QueueShared<T>::Cell* oc =
             &old_a->cells[static_cast<uint64_t>(i) & old_a->mask];
-        T* p = oc->data.exchange(nullptr, std::memory_order_acq_rel);
-        if (p == nullptr) {
-            continue; // 该槽已被消费（窗口建立前 thief 偷走），跳过
+        T* p = oc->data.load(std::memory_order_relaxed);
+        if (p != nullptr) {
+            p->~T();
+            oc->data.store(nullptr, std::memory_order_relaxed);
         }
-        typename QueueShared<T>::Cell* nc =
-            &new_a->cells[static_cast<uint64_t>(i) & new_a->mask];
-        nc->data.store(p, std::memory_order_relaxed);
-        nc->round.store(static_cast<uint64_t>(i) + 1, std::memory_order_release);
     }
 
     // 5) 发布新 Array（release store 使后续 thief 可见完整数据）
     s->array_.store(new_a, std::memory_order_release);
     current_ = new_a;
 
-    // 6) 释放旧 Array 本体：其 [t,b) 槽已 exchange 置空，<t 早空，无残留数据；
-    //    不 delete 指向的 T（数据已在 new_a，由其消费方 delete，防 double-free）。
+    // 6) 释放旧 Array 本体：其 [t,b) 槽已置空，<t 早空，无残留数据。
     delete old_a;
 }
 
@@ -227,18 +275,19 @@ bool QueueWorker<T>::pop(T& item)
     if (b - 1 > t) {
         // 正常 LIFO 取尾（位置 b-1，无 thief 竞争：thief 只从 top 侧）
         typename QueueShared<T>::Cell* cell = &a->cells[static_cast<uint64_t>(b - 1) & a->mask];
-        T* p = cell->data.exchange(nullptr, std::memory_order_acq_rel);
+        T* p = cell->data.load(std::memory_order_acquire);
         if (p == nullptr) {
             return false; // 防御（owner 独占 b-1 > t，正常不触发）
         }
-        // 消费后 CAS 置 round 无效（0）：防环绕复用后 thief 误读"旧 round + 空 data"；
+        bottom_ = b - 1;
+        item = std::move(*p);
+        p->~T();
+        // 内联 storage 必须在 move + 析构后才可被环绕复用。
+        cell->data.store(nullptr, std::memory_order_release);
         // 仅当 round 仍是自己的（= b）才清，避免覆盖 owner 环绕后已写入的新 round。
         uint64_t expected_round = static_cast<uint64_t>(b);
         cell->round.compare_exchange_weak(expected_round, 0, std::memory_order_acq_rel,
                                           std::memory_order_relaxed);
-        bottom_ = b - 1;
-        item = std::move(*p);
-        delete p;
         return true;
     }
 
@@ -253,18 +302,19 @@ bool QueueWorker<T>::pop(T& item)
         return false; // thief 抢走
     }
     typename QueueShared<T>::Cell* cell = &a->cells[static_cast<uint64_t>(t) & a->mask];
-    T* p = cell->data.exchange(nullptr, std::memory_order_acq_rel);
+    T* p = cell->data.load(std::memory_order_acquire);
     bottom_ = t + 1;
     if (p == nullptr) {
         return false;
     }
+    item = std::move(*p);
+    p->~T();
+    cell->data.store(nullptr, std::memory_order_release);
     {
         uint64_t expected_round = static_cast<uint64_t>(t) + 1;
         cell->round.compare_exchange_weak(expected_round, 0, std::memory_order_acq_rel,
                                           std::memory_order_relaxed);
     }
-    item = std::move(*p);
-    delete p;
     return true;
 }
 
@@ -319,19 +369,21 @@ bool QueueStealer<T>::stealLocked(T& item)
         return false; // 竞争失败
     }
 
-    // 认领成功，独占位置 t
-    T* p = cell->data.exchange(nullptr, std::memory_order_acq_rel);
+    // 认领成功，独占位置 t。对象销毁前不能清 data：内联 storage 尚未
+    // 释放时 owner 不能环绕复用它。
+    T* p = cell->data.load(std::memory_order_acquire);
     if (p == nullptr) {
         return false; // 防御（round==t+1 应保证 data 可见且非空）
     }
+    item = std::move(*p);
+    p->~T();
+    cell->data.store(nullptr, std::memory_order_release);
     // 消费后 CAS 置 round 无效（0），防环绕复用误判
     {
         uint64_t expected_round = static_cast<uint64_t>(t) + 1;
         cell->round.compare_exchange_weak(expected_round, 0, std::memory_order_acq_rel,
                                           std::memory_order_relaxed);
     }
-    item = std::move(*p);
-    delete p;
     return true;
 }
 
