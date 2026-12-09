@@ -95,8 +95,8 @@ public:
     QueueStealer<T> make_stealer() const;  // 返回共享同一 SharedData 的 thief 视图
 
     // ---- owner 专用 ----
-    [[gnu::always_inline]] bool push(const T& item);  // 尾插 LIFO；满时自动 grow
-    [[gnu::always_inline]] bool push(T&& item);
+    bool push(const T& item);  // 尾插 LIFO；满时自动 grow
+    bool push(T&& item);
     bool pop(T& item);         // 尾取 LIFO
 
     size_t size() const;       // 近似（top 异步）
@@ -107,7 +107,7 @@ private:
     friend class QueueStealer<T>;
 
     template <typename U>
-    [[gnu::always_inline]] bool tryPushFast(U&& item);
+    bool tryPushFast(U&& item);
     template <typename U>
     [[gnu::noinline, gnu::cold]] bool pushSlow(U&& item);
     void grow();               // owner：容量满时扩容
@@ -142,7 +142,7 @@ private:
 // QueueWorker —— owner 实现
 template <typename T>
 template <typename U>
-[[gnu::always_inline]] inline bool QueueWorker<T>::tryPushFast(U&& item)
+inline bool QueueWorker<T>::tryPushFast(U&& item)
 {
     QueueShared<T>* s = shared_plain_;
     typename QueueShared<T>::Array* a = current_;
@@ -180,7 +180,7 @@ template <typename U>
 }
 
 template <typename T>
-[[gnu::always_inline]] inline bool QueueWorker<T>::push(const T& item)
+inline bool QueueWorker<T>::push(const T& item)
 {
     if (tryPushFast(item)) {
         return true;
@@ -189,7 +189,7 @@ template <typename T>
 }
 
 template <typename T>
-[[gnu::always_inline]] inline bool QueueWorker<T>::push(T&& item)
+inline bool QueueWorker<T>::push(T&& item)
 {
     if (tryPushFast(std::move(item))) {
         return true;
